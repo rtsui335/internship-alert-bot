@@ -3,19 +3,29 @@ name: Internship Check
 on:
   schedule:
     - cron: "0 */3 * * *"
-
   workflow_dispatch:
+    inputs:
+      notify:
+        description: Send new internship alerts to Discord (main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: stackhacks-internship-check
+  cancel-in-progress: false
+
 jobs:
   check-internships:
+    if: github.event_name != 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref == 'refs/heads/main' && 'main' || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -25,22 +35,28 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Check for new internships
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          TEST_MODE: ${{ inputs.test_mode }}
+      - name: Run tests
+        run: python -m unittest -v
+
+      - name: Preview new internships
+        if: github.event_name == 'workflow_dispatch' && (!inputs.notify || github.ref != 'refs/heads/main')
         run: python scraper.py
 
-      - name: Save seen internships
+      - name: Check for new internships
+        id: deliver
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.notify)
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python scraper.py --notify
+
+      - name: Save confirmed deliveries even if a later alert fails
+        if: "!cancelled() && github.ref == 'refs/heads/main' && (steps.deliver.outcome == 'success' || steps.deliver.outcome == 'failure')"
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add seen_jobs.json
-
-          if git diff --cached --quiet; then
-            echo "No new jobs to save."
-          else
+          if ! git diff --cached --quiet; then
             git commit -m "Update seen internships"
-            git push
+            git pull --rebase origin main
+            git push origin HEAD:main
           fi
