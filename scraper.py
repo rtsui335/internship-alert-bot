@@ -1,8 +1,12 @@
+import argparse
 import hashlib
+import math
 import json
 import os
 import re
 from pathlib import Path
+from time import sleep
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -14,7 +18,9 @@ SOURCE_URL = (
 )
 
 SEEN_FILE = Path("seen_jobs.json")
-WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+MAX_ALERTS = 5
+MAX_BACKLOG = 50
+MAX_RETRY_SECONDS = 30
 
 # Roles for now are SWE and Data Science related. This can be expanded later
 
@@ -152,6 +158,8 @@ def parse_jobs(readme):
 
         # First link is normally the direct employer application.
         link = application_links[0]["href"]
+        if not link.startswith("https://") or not company or not role:
+            continue
 
         jobs.append({
             "company": company,
@@ -179,11 +187,16 @@ def is_relevant(job):
 
 
 def job_id(job):
-    # Application URL gives us a stable identifier
-    return hashlib.sha256(
-        job["link"].encode("utf-8")
-    ).hexdigest()
-
+    url = urlsplit(job["link"])
+    # Ignore marketing tags without discarding parameters that identify jobs.
+    query = [
+        (key, value)
+        for key, value in parse_qsl(url.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_")
+        and not (key == "ref" and value.casefold() == "simplify")
+    ]
+    stable_url = urlunsplit(url._replace(query=urlencode(query)))
+    return hashlib.sha256(stable_url.encode("utf-8")).hexdigest()
 
 def load_seen():
     if not SEEN_FILE.exists():
@@ -209,12 +222,11 @@ def save_seen(seen):
     temporary_file.replace(SEEN_FILE)
 
 
-def send_discord(job):
+def send_discord(job, webhook_url):
     category = get_category(job) or "Other"
-    if not WEBHOOK_URL:
-        raise RuntimeError("DISCORD_WEBHOOK_URL is not set.")
 
     payload = {
+        "allowed_mentions": {"parse": []},
         "embeds": [
             {
                 "title": "Alert: New Summer 2027 Internship",
@@ -228,7 +240,7 @@ def send_discord(job):
                     },
                     {
                         "name": "Location",
-                        "value": job["location"],
+                        "value": job["location"] or "Not listed",
                         "inline": True,
                     },
                     {
@@ -244,77 +256,83 @@ def send_discord(job):
         ]
     }
 
-    response = requests.post(WEBHOOK_URL, json=payload, timeout=30)
-    response.raise_for_status()
-
-def send_test_notification():
-    test_job = {
-        "company": "Test Company",
-        "role": "Software Engineer Intern",
-        "location": "New York, NY",
-        "link": "https://github.com/SimplifyJobs/Summer2027-Internships",
-    }
-
-    print("Sending test internship notification...")
-    send_discord(test_job)
-    print("Test notification sent!")
-
-
-def main():
-    print("Checking SimplifyJobs...")
-
-    readme = get_readme()
-    jobs = parse_jobs(readme)
-
-    relevant_jobs = [job for job in jobs if is_relevant(job)]
-
-    print(f"Found {len(jobs)} total internships.")
-    print(f"Found {len(relevant_jobs)} relevant CS internships.")
-
-    seen = load_seen()
-
-    # First run:
-    # mark everything currently listed as seen.
-    # This prevents 100+ Discord notifications.
-    if not seen:
-        if not relevant_jobs:
-            print("ERROR: No jobs were parsed.")
-            print("Refusing to initialize an empty database.")
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                webhook_url, params={"wait": "true"}, json=payload,
+                timeout=30, allow_redirects=False,
+            )
+        except requests.RequestException:
+            # An ambiguous delivery should not be retried in this run,
+            # and request exceptions can contain the secret webhook URL.
+            raise RuntimeError("Discord delivery could not be confirmed.") from None
+        if response.status_code == 200:
+            try:
+                receipt = response.json()
+            except ValueError:
+                raise RuntimeError("Discord returned no valid message receipt.") from None
+            if not isinstance(receipt, dict) or not receipt.get("id"):
+                raise RuntimeError("Discord returned no message ID.")
             return
+        if response.status_code != 429:
+            raise RuntimeError(f"Discord returned HTTP {response.status_code}.")
+        if attempt == 2:
+            break
+        try:
+            delay = float(response.headers["Retry-After"])
+        except (KeyError, ValueError, TypeError):
+            raise RuntimeError("Discord rate limited delivery without a usable Retry-After.") from None
+        if not math.isfinite(delay) or not 0 <= delay <= MAX_RETRY_SECONDS:
+            raise RuntimeError("Discord retry delay is outside this run's limit.")
+        sleep(max(delay, 0.25))
+    raise RuntimeError("Discord is still rate limiting delivery; remaining jobs stay pending.")
 
-        seen = {job_id(job) for job in relevant_jobs}
 
-        save_seen(seen)
+def main(mode="dry-run", source_file=None):
+    print("Checking SimplifyJobs...")
+    readme = Path(source_file).read_text(encoding="utf-8") if source_file else get_readme()
+    jobs = parse_jobs(readme)
+    relevant = {}
+    for job in jobs:
+        if is_relevant(job):
+            relevant.setdefault(job_id(job), job)
+    if not relevant:
+        raise RuntimeError("No matching jobs parsed; refusing to send or update state.")
+    seen = load_seen()
+    pending = [(key, job) for key, job in relevant.items() if key not in seen]
+    print(f"{len(jobs)} parsed; {len(relevant)} unique matches; {len(pending)} pending.")
 
-        print("Initial job database created.")
-        print(f"Saved {len(seen)} existing internships.")
-        print("No Discord notifications sent.")
+    if mode == "dry-run":
+        for _, job in pending[:MAX_ALERTS]:
+            print(f"Preview: {job['company']} | {job['role']}")
+        print("Dry run: no Discord messages or state changes.")
         return
-
-    new_jobs = [
-        job
-        for job in relevant_jobs
-        if job_id(job) not in seen
-    ]
-
-    print(f"Found {len(new_jobs)} new internships.")
-
-    for job in new_jobs:
-        print(f"NEW: [{get_category(job)}] {job['company']} - {job['role']}")
-
-        send_discord(job)
-        seen.add(job_id(job))
-        # Persist after every successful notification. If a later webhook call
-        # fails, already-notified jobs will not be sent again on the next run.
+    if mode == "baseline":
+        save_seen(seen | set(relevant))
+        print(f"Added {len(pending)} existing listings to baseline; no Discord messages.")
+        return
+    if not seen or len(pending) > MAX_BACKLOG:
+        raise RuntimeError("Missing baseline or unusual backlog. Preview before restoring delivery.")
+    if not pending:
+        return
+    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    if not webhook_url:
+        raise RuntimeError("DISCORD_WEBHOOK_URL is not set.")
+    for key, job in pending[:MAX_ALERTS]:
+        send_discord(job, webhook_url)
+        seen.add(key)
         save_seen(seen)
-
-    save_seen(seen)
-
-    print("Done!")
+        print(f"Sent: {job['company']} | {job['role']}")
+    print(f"{max(0, len(pending) - MAX_ALERTS)} remaining for a later run.")
 
 
 if __name__ == "__main__":
-    if os.getenv("TEST_MODE") == "true":
-        send_test_notification()
-    else:
-        main()
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--notify", action="store_true", help="Send up to five new alerts")
+    mode.add_argument("--baseline", action="store_true", help="Record existing listings without sending")
+    parser.add_argument("--source-file", help="Use a local README snapshot (never for live delivery)")
+    args = parser.parse_args()
+    if args.source_file and args.notify:
+        parser.error("--source-file cannot be used with --notify")
+    main("notify" if args.notify else "baseline" if args.baseline else "dry-run", args.source_file)
